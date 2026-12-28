@@ -21,9 +21,15 @@ namespace Oracle
     /// 当前进度（Phase 2）：配置层 + 每帧驱动 + 战局状态捕获（GameWorld.OnGameStarted）。
     /// </summary>
     [BepInPlugin(PluginsInfo.GUID, PluginsInfo.NAME, PluginsInfo.VERSION)]
+    // 软依赖只用于排序：装有 Fika 时让它先加载，Oracle 才能在 Load() 里看到它；
+    // 没装 Fika 时不产生任何依赖错误。真正的限制在 Load() 开头的 IsFikaLoaded() 检查。
+    [BepInDependency(FikaPluginGuid, BepInDependency.DependencyFlags.SoftDependency)]
     [BepInProcess("EscapeFromTarkov.exe")]
     public class PluginsCore : BasePlugin
     {
+        /// <summary>Fika 的插件 GUID（SPT 5.0 的 Fika.Core 3.0.0 仍是这个，未改名）。</summary>
+        private const string FikaPluginGuid = "com.fika.core";
+
         /// <summary>本插件的 Harmony 实例。静态持有以便后续模块动态增删补丁。</summary>
         internal static Harmony Harmony { get; private set; }
 
@@ -126,6 +132,16 @@ namespace Oracle
         {
             Log.LogInfo("Oracle 5.0 正在加载...");
 
+            // 限制器：装有 Fika 时不加载 Oracle。
+            // BepInEx 6 (IL2CPP) 没有 BepInEx 5 的静态 Chainloader.PluginInfos，
+            // 对应的已加载插件表是 IL2CPPChainloader.Instance.Plugins。
+            if (IsFikaLoaded())
+            {
+                Log.LogWarning("[Oracle] 检测到 Fika，限制器生效：跳过 Oracle 的初始化与补丁注册。");
+                return;
+            }
+            Log.LogInfo("[Oracle] Fika 检测: 未安装，继续加载。");
+
             // 顺序不可颠倒：配置项的显示名要经过 .i18n()，语言必须先就绪
             LocaleManager.Initialize(Config);
             Log.LogInfo($"[Oracle] 语言已加载，当前: {LocaleManager.CurrentLanguage.Value}");
@@ -155,6 +171,49 @@ namespace Oracle
             InitializePatches();
 
             Log.LogInfo("Oracle 5.0 加载完成");
+        }
+
+        /// <summary>
+        /// 检查 Fika 是否已加载。
+        /// BepInEx 6 (IL2CPP) 没有 BepInEx 5 的静态 Chainloader.PluginInfos，
+        /// 等价物是 IL2CPPChainloader.Instance.Plugins（Dictionary&lt;string, PluginInfo&gt;）。
+        /// 除 GUID 外再按插件文件名兜底，避免以后 Fika 改 GUID 时限制器静默失效。
+        /// </summary>
+        private bool IsFikaLoaded()
+        {
+            try
+            {
+                var plugins = IL2CPPChainloader.Instance?.Plugins;
+                if (plugins == null)
+                {
+                    Log.LogWarning("[Oracle] Fika 检测失败: IL2CPPChainloader.Instance.Plugins 为 null");
+                    return false;
+                }
+
+                foreach (var pair in plugins)
+                {
+                    var info = pair.Value;
+                    if (info == null) continue;
+
+                    string guid = info.Metadata != null ? info.Metadata.GUID : pair.Key;
+                    if (string.Equals(guid, FikaPluginGuid, StringComparison.OrdinalIgnoreCase))
+                        return true;
+
+                    if (!string.IsNullOrEmpty(info.Location))
+                    {
+                        string fileName = System.IO.Path.GetFileName(info.Location);
+                        if (!string.IsNullOrEmpty(fileName) &&
+                            fileName.StartsWith("Fika.", StringComparison.OrdinalIgnoreCase))
+                            return true;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                // 失败安全必须可观测，否则"检测没跑起来"会被误当成"Fika 未安装"
+                Log.LogWarning($"[Oracle] Fika 检测异常（按未安装处理）: {ex.Message}");
+            }
+            return false;
         }
 
         /// <summary>
